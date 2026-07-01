@@ -5,3 +5,6 @@ prep/
 .env
 *.tsbuildinfo
 .CLAUDE.md
+CLAUDE.md
+project.md
+.claude/

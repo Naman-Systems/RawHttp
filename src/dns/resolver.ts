@@ -28,14 +28,10 @@ export class DnsResolver {
     this.cache = cache ?? new DnsCache(this.options.ttlOverride);
   }
 
-  // Resolve hostname to a list of IPv4 addresses.
-  // Checks the cache first, then sends a UDP A-record query.
-  // Retries once on timeout before throwing.
   async resolve(hostname: string): Promise<string[]> {
     const cached = this.cache.get(hostname);
     if (cached) return cached;
 
-    // Random 16-bit transaction ID
     const txId = Math.floor(Math.random() * 0xffff);
     const query = buildQuery(hostname, txId);
 
@@ -44,7 +40,7 @@ export class DnsResolver {
       response = await this._sendQuery(query, txId);
     } catch (err) {
       if (err instanceof Error && err.message.includes('timed out')) {
-        // One retry on timeout; UDP has no delivery guarantee
+        // UDP has no delivery guarantee — one retry is enough
         response = await this._sendQuery(query, txId);
       } else {
         throw err;
@@ -56,15 +52,12 @@ export class DnsResolver {
       throw new Error(`No A records found for ${hostname}`);
     }
 
-    // Cache using the minimum TTL from all returned records
     const minTtl = response.records.reduce((m, r) => Math.min(m, r.ttl), Infinity);
     this.cache.set(hostname, ips, minTtl);
 
     return ips;
   }
 
-  // Send a single UDP DNS query and return the parsed response.
-  // Rejects after options.timeoutMs milliseconds.
   private _sendQuery(query: Buffer, expectedTxId: number): Promise<ReturnType<typeof parseResponse>> {
     return new Promise((resolve, reject) => {
       const socket = dgram.createSocket('udp4');
@@ -88,8 +81,7 @@ export class DnsResolver {
         if (done) return;
         try {
           const parsed = parseResponse(msg);
-          // Match transaction ID to ignore stray responses
-          if (parsed.id !== expectedTxId) return;
+          if (parsed.id !== expectedTxId) return; // stray response from a previous query
           done = true;
           clearTimeout(timer);
           try { socket.close(); } catch { /* already closed */ }
@@ -112,7 +104,6 @@ export class DnsResolver {
     });
   }
 
-  // Expose the cache so the proxy can inspect it (used in tests and CLI)
   get cache_(): DnsCache {
     return this.cache;
   }

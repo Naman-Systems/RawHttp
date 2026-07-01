@@ -1,10 +1,8 @@
-// Builds raw HTTP/1.1 response buffers from structured components.
-//
-// HTTP/1.1 response format:
-//   status-line  = HTTP-version SP status-code SP reason-phrase CRLF
-//   header-field = field-name ":" SP field-value CRLF
-//   empty-line   = CRLF
-//   body         = *OCTET
+// HTTP/1.1 response wire format:
+//   HTTP/1.1 <status> <phrase>\r\n
+//   Header: value\r\n
+//   \r\n
+//   <body bytes>
 
 const STATUS_PHRASES: Record<number, string> = {
   200: 'OK',
@@ -26,9 +24,7 @@ const STATUS_PHRASES: Record<number, string> = {
   504: 'Gateway Timeout',
 };
 
-// Build a complete HTTP/1.1 response buffer.
-// Content-Length is always set from body.length, overriding any value in headers.
-// The caller is responsible for setting the Connection header appropriately.
+// Content-Length is always derived from the actual body to prevent mismatches.
 export function buildResponse(
   status: number,
   headers: Record<string, string>,
@@ -50,7 +46,6 @@ export function buildResponse(
   return Buffer.concat([Buffer.from(head, 'latin1'), body]);
 }
 
-// Convenience: build a plain-text error response and close the connection.
 export function buildErrorResponse(status: number): Buffer {
   const phrase = STATUS_PHRASES[status] ?? 'Error';
   const body = Buffer.from(`${status} ${phrase}\r\n`, 'utf8');

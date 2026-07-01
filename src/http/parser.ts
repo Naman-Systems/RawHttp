@@ -3,22 +3,19 @@
 //   request-line   = method SP request-target SP HTTP-version CRLF
 //   header-field   = field-name ":" OWS field-value OWS CRLF
 //   empty-line     = CRLF
-//   message-body   = *OCTET
+//   body           = *OCTET
 //
-// Body framing is determined by headers:
-//   Transfer-Encoding: chunked  -> chunked body (see below)
-//   Content-Length: N           -> exactly N bytes follow
-//   (neither)                   -> no body (GET, HEAD, etc.)
+// Body length comes from headers:
+//   Transfer-Encoding: chunked  → variable-size chunks until "0\r\n\r\n"
+//   Content-Length: N           → exactly N bytes
+//   (neither)                   → no body (typical for GET, HEAD)
 //
-// Chunked encoding:
-//   chunk = chunk-size CRLF chunk-data CRLF
-//   last-chunk = "0" CRLF
-//   chunked-body = *chunk last-chunk CRLF
+// Chunked wire format:
+//   <hex-size>\r\n<data>\r\n  ...repeated...  0\r\n\r\n
 //
-// TCP fragmentation: a single HTTP request may arrive across many TCP
-// segments.  The parser accumulates chunks in an internal buffer and
-// only returns a result once the full request (including body) is
-// available, or emits an error code on protocol violations.
+// TCP can split a single request across multiple data events, so the
+// parser is stateful — it keeps a leftover buffer and picks up where it
+// left off on the next feed() call.
 
 export interface ParsedRequest {
   method: string;
@@ -28,9 +25,8 @@ export interface ParsedRequest {
   body: Buffer;
 }
 
-// null  -> need more data (call feed() again with the next chunk)
-// { request } -> complete request parsed
-// { error: N } -> protocol error; N is the HTTP status code to return
+// null means "still waiting for more bytes"
+// { error: N } means send that HTTP status to the client and close
 export type ParseResult = { request: ParsedRequest } | { error: number } | null;
 
 // Maximum total size of the request line + headers before CRLFCRLF.
@@ -58,19 +54,13 @@ export class HttpParser {
   private chunkSize = 0;
   private bodyChunks: Buffer[] = [];
 
-  // Append a new TCP segment to the internal buffer and attempt to advance
-  // the parse state machine.  Returns:
-  //   null             -> more data needed
-  //   { request }      -> complete request ready
-  //   { error: code }  -> malformed input; send this HTTP error to the client
   feed(chunk: Buffer): ParseResult {
     this.buf = Buffer.concat([this.buf, chunk]);
     return this._process();
   }
 
-  // Reset to initial state for the next request on a keep-alive connection.
-  // Any bytes that arrived after the previous request (pipelined data) are
-  // preserved in the internal buffer and processed immediately.
+  // Call after a complete request to reuse the parser on a keep-alive connection.
+  // Any leftover bytes (pipelined next request) are kept and processed immediately.
   reset(): ParseResult {
     this.state = 'headers';
     this.method = '';
@@ -85,9 +75,8 @@ export class HttpParser {
   }
 
   private _process(): ParseResult {
-    // Run the state machine in a loop so that a single feed() call can
-    // advance through multiple states (e.g. headers → body → done) when all
-    // the bytes for both arrive in one TCP segment.
+    // Loop so a single feed() can advance through headers → body → done
+    // when everything arrives in one segment.
     while (true) {
       if (this.state === 'headers') {
         const r = this._parseHeaders();
@@ -105,8 +94,7 @@ export class HttpParser {
     }
   }
 
-  // Returns undefined when headers are successfully parsed and body state is
-  // entered, or a ParseResult (including null for more-data) on any other outcome.
+  // Returns undefined on success (body state entered), ParseResult otherwise.
   private _parseHeaders(): ParseResult | undefined {
     // Enforce header-size limit before we even find the end.
     if (this.buf.length > MAX_HEADER_BYTES) {
@@ -186,7 +174,6 @@ export class HttpParser {
     return this._complete(body);
   }
 
-  // Returns undefined to signal "continue looping", or a ParseResult.
   private _parseBodyChunked(): ParseResult | undefined {
     while (true) {
       if (this.chunkSub === 'size') {
@@ -239,8 +226,6 @@ export class HttpParser {
     };
   }
 
-  // Find the index of the first \r\n\r\n in buf within [0, limit).
-  // Returns -1 if not found.
   private _findCRLFCRLF(buf: Buffer, start: number, limit: number): number {
     const end = Math.min(limit, buf.length) - 3;
     for (let i = start; i <= end; i++) {
@@ -251,7 +236,6 @@ export class HttpParser {
     return -1;
   }
 
-  // Find index of first \r\n in buf.  Returns -1 if not found.
   private _findCRLF(buf: Buffer): number {
     for (let i = 0; i < buf.length - 1; i++) {
       if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i;

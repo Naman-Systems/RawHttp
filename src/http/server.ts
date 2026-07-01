@@ -8,8 +8,6 @@ export interface ServerOptions {
   host?: string;
 }
 
-// Create and return a raw TCP server that speaks HTTP/1.1.
-// The returned server is not started yet; call server.listen() on the result.
 export function createHttpServer(router: Router, options: ServerOptions): net.Server {
   const server = net.createServer((socket) => {
     handleConnection(socket, router);
@@ -27,9 +25,8 @@ function handleConnection(socket: net.Socket, router: Router): void {
   const parser = new HttpParser();
 
   socket.on('data', (chunk: Buffer) => {
-    // A single TCP segment may contain multiple pipelined requests or just a
-    // fragment of one.  Loop so that multiple complete requests are all served
-    // before waiting for the next data event.
+    // One segment can carry a fragment of a request or several pipelined ones.
+    // Loop until we need more bytes.
     let result = parser.feed(chunk);
 
     while (result !== null) {
@@ -66,8 +63,6 @@ function handleConnection(socket: net.Socket, router: Router): void {
         return;
       }
 
-      // Keep-alive: reset parser and process any bytes already buffered
-      // (HTTP pipelining – next request may have arrived in the same segment)
       result = parser.reset();
     }
   });

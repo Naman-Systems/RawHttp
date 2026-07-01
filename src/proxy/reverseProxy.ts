@@ -1,14 +1,6 @@
-// Reverse proxy that ties the raw HTTP server (Part A) with the custom DNS
-// resolver (Part B).
-//
 // Per-request flow:
-//   1. Client connects → HTTP parser accumulates bytes across TCP segments
-//   2. Full request parsed → DNS resolver looks up upstream hostname
-//      (cache hit is common after the first request)
-//   3. Raw TCP socket opened to resolved IP + upstream port
-//   4. Rewritten request forwarded; upstream response piped back chunk by
-//      chunk without buffering the whole body in memory
-//   5. Any upstream error → 502 Bad Gateway sent to client
+//   client bytes → HTTP parser → DNS resolve (cached after first hit)
+//   → raw TCP to upstream → pipe response chunks back → close
 
 import * as net from 'net';
 import { HttpParser, ParsedRequest } from '../http/parser';
@@ -25,14 +17,12 @@ export interface ProxyOptions {
 
 const DEFAULT_CONNECT_TIMEOUT = 10_000;
 
-// Create and return a net.Server that acts as a reverse proxy.
-// Call .listen() on the result to start accepting connections.
 export function createProxy(options: ProxyOptions): net.Server {
   const connectTimeout = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT;
 
   const server = net.createServer((clientSocket) => {
     const parser = new HttpParser();
-    let forwarding = false; // Only forward one request per connection
+    let forwarding = false; // one request per connection; ignore pipelined extras
 
     clientSocket.on('data', (chunk: Buffer) => {
       if (forwarding) return; // Ignore pipelined requests; proxy is request/response
@@ -84,9 +74,8 @@ async function forwardRequest(
   options: ProxyOptions,
   connectTimeoutMs: number,
 ): Promise<void> {
-  // Resolve upstream hostname to an IP via the custom DNS resolver
   const ips = await options.resolver.resolve(options.upstreamHost);
-  const upstreamIp = ips[0]; // Use first resolved address
+  const upstreamIp = ips[0];
 
   return new Promise<void>((resolve, reject) => {
     const upstream = new net.Socket();
@@ -115,8 +104,6 @@ async function forwardRequest(
       fail(err);
     });
 
-    // Pipe upstream response chunks directly to client as they arrive.
-    // This avoids buffering the full response body in memory.
     upstream.on('data', (chunk: Buffer) => {
       if (!clientSocket.destroyed) clientSocket.write(chunk);
     });
@@ -134,29 +121,23 @@ async function forwardRequest(
 
     upstream.connect(options.upstreamPort, upstreamIp, () => {
       clearTimeout(timer);
-      // Build and send the rewritten request to the upstream
       const requestBuf = buildUpstreamRequest(req, options.upstreamHost);
       upstream.write(requestBuf);
     });
 
-    // If the client closes while we're forwarding, tear down upstream too
     clientSocket.on('close', () => {
       if (!upstream.destroyed) upstream.destroy();
     });
   });
 }
 
-// Reconstruct the HTTP request buffer to forward to the upstream.
-// - Rewrites the Host header to the upstream hostname
-// - Sets Connection: close (proxy uses one upstream connection per request)
-// - If original was chunked, replaces with Content-Length (body is already decoded)
+// Rewrites Host, sets Connection: close, and converts chunked bodies to Content-Length
+// (the body is already decoded by the parser, so we just send the raw bytes).
 function buildUpstreamRequest(req: ParsedRequest, upstreamHost: string): Buffer {
   const headers = new Map(req.headers);
   headers.set('host', upstreamHost);
   headers.set('connection', 'close');
 
-  // If original used chunked encoding, the body is already decoded.
-  // Replace transfer-encoding with the correct content-length.
   if (headers.has('transfer-encoding')) {
     headers.delete('transfer-encoding');
     headers.set('content-length', req.body.length.toString());
