@@ -1,0 +1,24 @@
+{
+  "name": "basics-raw-http",
+  "version": "1.0.0",
+  "description": "Raw HTTP server and reverse proxy on TCP sockets with custom DNS resolver on UDP",
+  "main": "dist/cli.js",
+  "scripts": {
+    "build": "tsc",
+    "start:server": "node dist/cli.js server",
+    "start:proxy": "node dist/cli.js proxy",
+    "dev:server": "ts-node src/cli.ts server",
+    "dev:proxy": "ts-node src/cli.ts proxy",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "commander": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.0.0",
+    "vitest": "^1.0.0"
+  }
+}

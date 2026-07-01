@@ -1,0 +1,7 @@
+node_modules/
+dist/
+prep/
+*.js.map
+.env
+*.tsbuildinfo
+.CLAUDE.md
