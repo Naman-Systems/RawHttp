@@ -243,10 +243,6 @@ export class HttpParser {
     }
   }
 
-  function isValidHeaderName(name: string): boolean {
-    return /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name);
-  }
-
   private _complete(body: Buffer): ParseResult {
     this.state = 'done';
     return {
@@ -267,6 +263,7 @@ export class HttpParser {
         return i;
       }
     }
+
     return -1;
   }
 
@@ -276,4 +273,8 @@ export class HttpParser {
     }
     return -1;
   }
+}
+
+function isValidHeaderName(name: string): boolean {
+  return /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name);
 }
