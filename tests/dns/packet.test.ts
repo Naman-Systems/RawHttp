@@ -181,6 +181,19 @@ describe('parseResponse', () => {
     expect(() => parseResponse(Buffer.from([0x00, 0x01]))).toThrow();
   });
 
+  it('rejects a DNS name with a compression pointer loop', () => {
+    const loopingPointer = Buffer.from([
+      0x00, 0x01,             // ID
+      0x81, 0x80,             // Flags
+      0x00, 0x01,             // QDCOUNT
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xc0, 0x0c,             // QNAME points back to itself
+      0x00, 0x01, 0x00, 0x01, // QTYPE, QCLASS
+    ]);
+
+    expect(() => parseResponse(loopingPointer)).toThrow(/compression pointer/i);
+  });
+
   it('handles a response with multiple A records', () => {
     // Two answer RRs for the same question
     const multiAnswer = Buffer.from([

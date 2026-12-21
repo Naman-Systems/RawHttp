@@ -133,6 +133,36 @@ describe('chunked body', () => {
     const req = assertRequest(new HttpParser().feed(raw));
     expect(req.body.toString()).toBe('Hello');
   });
+
+  it('consumes trailer fields before parsing a pipelined request', () => {
+    const parser = new HttpParser();
+    const raw = Buffer.from(
+      'POST /echo HTTP/1.1\r\n' +
+      'Transfer-Encoding: chunked\r\n' +
+      '\r\n' +
+      '5\r\nHello\r\n' +
+      '0\r\nX-Checksum: ok\r\n\r\n' +
+      'GET / HTTP/1.1\r\nHost: example.com\r\n\r\n',
+    );
+
+    const first = assertRequest(parser.feed(raw));
+    expect(first.body.toString()).toBe('Hello');
+
+    const second = parser.reset();
+    expect(assertRequest(second).path).toBe('/');
+  });
+
+  it('rejects invalid chunk sizes and missing chunk-data terminators', () => {
+    const invalidSize = Buffer.from(
+      'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5x\r\nHello\r\n0\r\n\r\n',
+    );
+    const invalidTerminator = Buffer.from(
+      'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHelloXX0\r\n\r\n',
+    );
+
+    expect(new HttpParser().feed(invalidSize)).toEqual({ error: 400 });
+    expect(new HttpParser().feed(invalidTerminator)).toEqual({ error: 400 });
+  });
 });
 
 // ── TCP fragmentation: headers split across chunks ───────────────────────────
@@ -181,6 +211,17 @@ describe('malformed requests', () => {
     const raw = Buffer.from('POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n');
     const result = new HttpParser().feed(raw);
     expect(result).toEqual({ error: 400 });
+  });
+
+  it.each([
+    'Content-Length: 5x',
+    'Transfer-Encoding: notchunked',
+    'Transfer-Encoding: chunked\r\nContent-Length: 0',
+    'Host: first\r\nHost: second',
+    'Invalid Header: value',
+  ])('returns error 400 for invalid or ambiguous framing/header data: %s', (headers) => {
+    const raw = Buffer.from(`POST / HTTP/1.1\r\n${headers}\r\n\r\n`);
+    expect(new HttpParser().feed(raw)).toEqual({ error: 400 });
   });
 
   it('returns error 431 when headers exceed 8 KB before CRLFCRLF', () => {

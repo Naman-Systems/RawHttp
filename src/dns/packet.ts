@@ -145,6 +145,7 @@ function readName(packet: Buffer, offset: number): { name: string; bytesConsumed
   const labels: string[] = [];
   let i = offset;
   let consumed = -1;
+  const visitedPointers = new Set<number>();
 
   while (i < packet.length) {
     const len = packet[i];
@@ -152,25 +153,29 @@ function readName(packet: Buffer, offset: number): { name: string; bytesConsumed
     if (len === 0) {
       // End-of-name sentinel
       if (consumed === -1) consumed = i - offset + 1; // include the 0x00
-      break;
+      return { name: labels.join('.'), bytesConsumed: consumed };
     }
 
     if ((len & 0xc0) === 0xc0) {
       // Compression pointer: top 2 bits are 11, remaining 14 bits are the target offset.
       // The pointer is always exactly 2 bytes at the current position.
-      if (i + 1 >= packet.length) break;
+      if (i + 1 >= packet.length) throw new Error('Truncated DNS compression pointer');
       if (consumed === -1) consumed = i - offset + 2;
       const ptr = ((len & 0x3f) << 8) | packet[i + 1];
+      if (ptr >= packet.length || visitedPointers.has(ptr)) {
+        throw new Error('Invalid DNS compression pointer');
+      }
+      visitedPointers.add(ptr);
       i = ptr;
       continue;
     }
 
+    if ((len & 0xc0) !== 0) throw new Error('Invalid DNS label length');
     i++;
-    if (i + len > packet.length) break;
+    if (i + len > packet.length) throw new Error('Truncated DNS label');
     labels.push(packet.slice(i, i + len).toString('ascii'));
     i += len;
   }
 
-  if (consumed === -1) consumed = i - offset;
-  return { name: labels.join('.'), bytesConsumed: consumed };
+  throw new Error('Unterminated DNS name');
 }

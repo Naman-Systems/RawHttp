@@ -120,34 +120,41 @@ export class HttpParser {
 
     // --- Request line ---
     const requestLine = lines[0];
-    const spaceA = requestLine.indexOf(' ');
-    const spaceB = requestLine.lastIndexOf(' ');
-    if (spaceA === -1 || spaceB === -1 || spaceA === spaceB) return { error: 400 };
+    const requestLineMatch = /^([A-Z]+) ([^ ]+) (HTTP\/1\.[01])$/.exec(requestLine);
+    if (!requestLineMatch) return { error: 400 };
 
-    this.method = requestLine.slice(0, spaceA);
-    this.path = requestLine.slice(spaceA + 1, spaceB);
-    this.version = requestLine.slice(spaceB + 1);
-
-    // Basic validation of request line fields
-    if (!this.method || !this.path || !this.version.startsWith('HTTP/')) return { error: 400 };
-    if (!/^[A-Z]+$/.test(this.method)) return { error: 400 };
+    this.method = requestLineMatch[1];
+    this.path = requestLineMatch[2];
+    this.version = requestLineMatch[3];
 
     // --- Header fields ---
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue; // skip empty trailing line
       const colon = line.indexOf(':');
-      if (colon === -1) continue; // ignore malformed header line
-      const name = line.slice(0, colon).trim().toLowerCase();
+      if (colon <= 0) return { error: 400 };
+      const name = line.slice(0, colon).toLowerCase();
       const value = line.slice(colon + 1).trim();
-      this.headers.set(name, value);
+      if (!isValidHeaderName(name)) return { error: 400 };
+      if (this.headers.has(name)) {
+        if (name === 'content-length' || name === 'transfer-encoding' || name === 'host') {
+          return { error: 400 };
+        }
+        this.headers.set(name, `${this.headers.get(name)}, ${value}`);
+      } else {
+        this.headers.set(name, value);
+      }
     }
 
     // --- Decide body framing ---
     const te = this.headers.get('transfer-encoding');
     const cl = this.headers.get('content-length');
 
-    if (te && te.toLowerCase().includes('chunked')) {
+    if (te !== undefined && cl !== undefined) return { error: 400 };
+
+    if (te !== undefined) {
+      const encodings = te.split(',').map((encoding) => encoding.trim().toLowerCase());
+      if (encodings.length !== 1 || encodings[0] !== 'chunked') return { error: 400 };
       this.state = 'body_chunked';
       this.bodyChunks = [];
       this.chunkSub = 'size';
@@ -155,8 +162,9 @@ export class HttpParser {
     }
 
     if (cl !== undefined) {
-      const len = parseInt(cl, 10);
-      if (isNaN(len) || len < 0) return { error: 400 };
+      if (!/^\d+$/.test(cl)) return { error: 400 };
+      const len = Number(cl);
+      if (!Number.isSafeInteger(len)) return { error: 400 };
       if (len === 0) return this._complete(Buffer.alloc(0));
       this.bodyBytesNeeded = len;
       this.state = 'body_cl';
@@ -179,17 +187,22 @@ export class HttpParser {
       if (this.chunkSub === 'size') {
         // Read: <hex-size>[; extensions]\r\n
         const crlf = this._findCRLF(this.buf);
-        if (crlf === -1) return null; // need more data
+        if (crlf === -1) {
+          return this.buf.length > MAX_HEADER_BYTES ? { error: 400 } : null;
+        }
 
-        const sizePart = this.buf.slice(0, crlf).toString('ascii').split(';')[0].trim();
-        const size = parseInt(sizePart, 16);
-        if (isNaN(size)) return { error: 400 };
+        const sizePart = this.buf.slice(0, crlf).toString('ascii').split(';', 1)[0];
+        if (!/^[0-9a-fA-F]+$/.test(sizePart)) return { error: 400 };
+        const size = Number.parseInt(sizePart, 16);
+        if (!Number.isSafeInteger(size) || size > Number.MAX_SAFE_INTEGER - 2) {
+          return { error: 400 };
+        }
 
         this.buf = this.buf.slice(crlf + 2); // consume size line + CRLF
         this.chunkSize = size;
 
         if (size === 0) {
-          // Last-chunk: expect final CRLF (trailer section not supported)
+          // Last-chunk: consume the trailer section before completing.
           this.chunkSub = 'trailer';
         } else {
           this.chunkSub = 'data';
@@ -198,19 +211,40 @@ export class HttpParser {
         // chunk-data followed by CRLF
         const needed = this.chunkSize + 2;
         if (this.buf.length < needed) return null;
+        if (this.buf[this.chunkSize] !== 0x0d || this.buf[this.chunkSize + 1] !== 0x0a) {
+          return { error: 400 };
+        }
         this.bodyChunks.push(this.buf.slice(0, this.chunkSize));
         this.buf = this.buf.slice(needed); // consume data + CRLF
         this.chunkSub = 'size';
       } else {
-        // trailer state: consume the closing CRLF after "0\r\n"
+        // An empty trailer section is just CRLF; otherwise it ends at CRLFCRLF.
+        if (this.buf.length > MAX_HEADER_BYTES) return { error: 431 };
         if (this.buf.length < 2) return null;
-        // Consume the empty trailer terminator \r\n
         if (this.buf[0] === 0x0d && this.buf[1] === 0x0a) {
           this.buf = this.buf.slice(2);
+        } else {
+          const end = this._findCRLFCRLF(this.buf, 0, this.buf.length);
+          if (end === -1) return null;
+
+          const trailerLines = this.buf.slice(0, end).toString('latin1').split('\r\n');
+          for (const line of trailerLines) {
+            const colon = line.indexOf(':');
+            if (colon <= 0 || !isValidHeaderName(line.slice(0, colon).toLowerCase())) {
+              return { error: 400 };
+            }
+            const name = line.slice(0, colon).toLowerCase();
+            if (name === 'content-length' || name === 'transfer-encoding') return { error: 400 };
+          }
+          this.buf = this.buf.slice(end + 4);
         }
         return this._complete(Buffer.concat(this.bodyChunks));
       }
     }
+  }
+
+  function isValidHeaderName(name: string): boolean {
+    return /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name);
   }
 
   private _complete(body: Buffer): ParseResult {
